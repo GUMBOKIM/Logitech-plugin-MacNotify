@@ -33,11 +33,11 @@
 
 Install it from the [Logitech Marketplace](https://marketplace.logi.com/plugin/MacNotify/en).
 
-Or download `MacNotify_1_0_1.lplug4` from [Releases](../../releases) and double-click it,
+Or download `MacNotify_1_0_2.lplug4` from [Releases](../../releases) and double-click it,
 or install via the Logi Plugin Tool:
 
 ```
-logiplugintool install MacNotify_1_0_1.lplug4
+logiplugintool install MacNotify_1_0_2.lplug4
 ```
 
 Then in **Logi Options+ → MX Master 4 → buttons**, you'll find the MacNotify actions:
@@ -69,8 +69,8 @@ Package for distribution:
 
 ```
 dotnet build -c Release
-logiplugintool pack ./bin/Release/ ./MacNotify_1_0_1.lplug4
-logiplugintool verify ./MacNotify_1_0_1.lplug4
+logiplugintool pack ./bin/Release/ ./MacNotify_1_0_2.lplug4
+logiplugintool verify ./MacNotify_1_0_2.lplug4
 ```
 
 ## How it works

@@ -42,6 +42,8 @@ namespace Loupedeck.MacNotifyPlugin
         private Int32 _restartCount;
         private DateTime _lastFireUtc = DateTime.MinValue;
         private Boolean _disposed;
+        private Boolean _exitHooked;
+        private readonly Object _lock = new Object();
 
         public NotificationWatcher(Action<String> onNotification, Action<Status, String> onStatusChanged = null)
         {
@@ -67,64 +69,141 @@ namespace Loupedeck.MacNotifyPlugin
             }
         }
 
-        public void Start() => this.StartLogStream();
+        public void Start()
+        {
+            KillOrphanedStreams();
+            this.StartLogStream();
+        }
 
         public void Dispose()
         {
-            this._disposed = true;
-            this._restartTimer?.Dispose();
-            this._pollTimer?.Dispose();
+            Process stream;
+            lock (this._lock)
+            {
+                if (this._disposed)
+                {
+                    return;
+                }
+                this._disposed = true;
+                this._restartTimer?.Dispose();
+                this._pollTimer?.Dispose();
+                stream = this._logStream;
+                this._logStream = null;
+            }
+            AppDomain.CurrentDomain.ProcessExit -= this.OnHostExit;
+            StopStream(stream);
+        }
+
+        private void OnHostExit(Object sender, EventArgs e) => this.Dispose();
+
+        // The stream runs inside a tiny sh wrapper that kills `log` as soon as
+        // its stdin reaches EOF. Our end of that pipe closes whenever this
+        // process goes away (Unload, normal exit, crash or SIGKILL), so the
+        // `log` child can never outlive the plugin host.
+        private const String StreamWrapper =
+            "/usr/bin/log stream --style compact --predicate \"$1\" </dev/null &\n" +
+            "log_pid=$!\n" +
+            "trap 'kill \"$log_pid\" 2>/dev/null; exit 0' TERM INT HUP\n" +
+            "read -r _\n" +
+            "kill \"$log_pid\" 2>/dev/null\n" +
+            "wait \"$log_pid\"\n";
+
+        private static void StopStream(Process process)
+        {
+            if (process == null)
+            {
+                return;
+            }
             try
             {
-                if (this._logStream != null && !this._logStream.HasExited)
+                // Closing stdin lets the wrapper stop `log` on its own...
+                process.StandardInput.Close();
+                if (!process.WaitForExit(1000))
                 {
-                    this._logStream.Kill();
+                    // ...and if it does not, take down the whole tree.
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(1000);
                 }
             }
             catch
             {
                 // The stream process is already gone.
             }
-            this._logStream?.Dispose();
+            process.Dispose();
+        }
+
+        // Version 1.0.1 and earlier ran `log stream` without the wrapper, so a
+        // host that exited without unloading the plugin left it orphaned
+        // (re-parented to launchd). Clean those up on start.
+        private static void KillOrphanedStreams()
+        {
+            try
+            {
+                using var pkill = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "/usr/bin/pkill",
+                    ArgumentList = { "-P", "1", "-f", "^/usr/bin/log stream .*" + TriggerMarker },
+                    UseShellExecute = false,
+                });
+                if (pkill != null && !pkill.WaitForExit(2000))
+                {
+                    pkill.Kill();
+                }
+            }
+            catch
+            {
+                // Best effort only.
+            }
         }
 
         private void StartLogStream()
         {
-            if (this._disposed)
+            lock (this._lock)
             {
-                return;
-            }
-
-            try
-            {
-                var psi = new ProcessStartInfo
+                if (this._disposed)
                 {
-                    FileName = "/usr/bin/log",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                };
-                psi.ArgumentList.Add("stream");
-                psi.ArgumentList.Add("--style");
-                psi.ArgumentList.Add("compact");
-                psi.ArgumentList.Add("--predicate");
-                psi.ArgumentList.Add(LogPredicate);
+                    return;
+                }
 
-                var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                process.OutputDataReceived += (_, e) => this.OnStreamLine(e.Data);
-                process.Exited += (_, _) => this.OnStreamExited();
-                process.Start();
-                process.BeginOutputReadLine();
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "/bin/sh",
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                    };
+                    psi.ArgumentList.Add("-c");
+                    psi.ArgumentList.Add(StreamWrapper);
+                    psi.ArgumentList.Add("sh");
+                    psi.ArgumentList.Add(LogPredicate);
 
-                this._logStream = process;
-                PluginLog.Info("Notification log stream started");
-                this._onStatusChanged?.Invoke(Status.Streaming, null);
+                    var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                    process.OutputDataReceived += (_, e) => this.OnStreamLine(e.Data);
+                    process.ErrorDataReceived += (_, _) => { }; // drain so `log` never blocks on stderr
+                    process.Exited += (_, _) => this.OnStreamExited(process);
+                    process.Start();
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+
+                    if (!this._exitHooked)
+                    {
+                        AppDomain.CurrentDomain.ProcessExit += this.OnHostExit;
+                        this._exitHooked = true;
+                    }
+                    this._logStream = process;
+                    PluginLog.Info("Notification log stream started");
+                }
+                catch (Exception ex)
+                {
+                    PluginLog.Warning($"Cannot start log stream ({ex.Message}); falling back to database polling");
+                    this.StartDbPollingLocked();
+                    return;
+                }
             }
-            catch (Exception ex)
-            {
-                PluginLog.Warning($"Cannot start log stream ({ex.Message}); falling back to database polling");
-                this.StartDbPolling();
-            }
+            this._onStatusChanged?.Invoke(Status.Streaming, null);
         }
 
         private void OnStreamLine(String line)
@@ -152,23 +231,28 @@ namespace Loupedeck.MacNotifyPlugin
             this._onNotification(bundleId);
         }
 
-        private void OnStreamExited()
+        private void OnStreamExited(Process process)
         {
-            if (this._disposed)
+            lock (this._lock)
             {
-                return;
-            }
+                if (this._disposed || !ReferenceEquals(process, this._logStream))
+                {
+                    return;
+                }
+                this._logStream = null;
+                process.Dispose();
 
-            if (Interlocked.Increment(ref this._restartCount) > MaxStreamRestarts)
-            {
-                PluginLog.Warning("Log stream keeps exiting; falling back to database polling");
-                this.StartDbPolling();
-                return;
-            }
+                if (++this._restartCount > MaxStreamRestarts)
+                {
+                    PluginLog.Warning("Log stream keeps exiting; falling back to database polling");
+                    this.StartDbPollingLocked();
+                    return;
+                }
 
-            PluginLog.Warning($"Log stream exited; restarting in 3 s (attempt {this._restartCount}/{MaxStreamRestarts})");
-            this._restartTimer?.Dispose();
-            this._restartTimer = new Timer(_ => this.StartLogStream(), null, 3000, Timeout.Infinite);
+                PluginLog.Warning($"Log stream exited; restarting in 3 s (attempt {this._restartCount}/{MaxStreamRestarts})");
+                this._restartTimer?.Dispose();
+                this._restartTimer = new Timer(_ => this.StartLogStream(), null, 3000, Timeout.Infinite);
+            }
         }
 
         // ==========================================================================================
@@ -184,14 +268,15 @@ namespace Loupedeck.MacNotifyPlugin
         private Int64 _lastRecId = -1;
         private Boolean _accessErrorLogged;
 
-        private void StartDbPolling()
+        // Caller must hold _lock.
+        private void StartDbPollingLocked()
         {
             if (this._disposed || this._pollTimer != null)
             {
                 return;
             }
-            this._onStatusChanged?.Invoke(Status.Fallback, null);
             this._pollTimer = new Timer(_ => this.Poll(), null, 0, 1000);
+            ThreadPool.QueueUserWorkItem(_ => this._onStatusChanged?.Invoke(Status.Fallback, null));
         }
 
         private void Poll()
@@ -279,9 +364,17 @@ namespace Loupedeck.MacNotifyPlugin
             psi.ArgumentList.Add(query);
 
             using var process = Process.Start(psi);
-            var stdout = process.StandardOutput.ReadToEnd().Trim();
-            process.StandardError.ReadToEnd();
-            process.WaitForExit(5000);
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(5000))
+            {
+                // Never leave a hung sqlite3 behind.
+                try { process.Kill(); } catch { }
+                process.WaitForExit(1000);
+                return null;
+            }
+            stderrTask.Wait(1000);
+            var stdout = stdoutTask.Wait(1000) ? stdoutTask.Result.Trim() : null;
 
             return process.ExitCode == 0 ? stdout : null;
         }

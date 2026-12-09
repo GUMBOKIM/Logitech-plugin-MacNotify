@@ -18,7 +18,7 @@ description: Feel your Mac notifications. Plays haptic feedback on the MX Master
 pluginFileName: MacNotifyPlugin.dll
 
 # Plugin version.
-version: 1.0.1
+version: 1.0.2
 
 # Author of the plugin. The author can be a company or an individual developer.
 author: daeheekim
@@ -77,7 +77,7 @@ licenseUrl: https://opensource.org/licenses/MIT
 # URL of the support page where the users can send improvement suggestions and report bugs.
 # The URL is shown in Loupedeck Marketplace. The page can be for example a GitHub issues page.
 # NOTE: This setting is recommended when publishing the plugin in Loupedeck Marketplace.
-supportPageUrl: mailto:dae4805@naver.com
+supportPageUrl: https://github.com/GUMBOKIM/Logitech-plugin-MacNotify/issues
 
 # URL of the plugin homepage. The URL is shown in Loupedeck Marketplace.
 homePageUrl: https://github.com/GUMBOKIM/Logitech-plugin-MacNotify
